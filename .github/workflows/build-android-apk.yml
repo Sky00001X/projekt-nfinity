@@ -10,13 +10,24 @@ on:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: android
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Set up Node 22 and build complete 3D game bundle
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build offline 3D game assets into Android APK
+        run: |
+          npm install --no-audit --no-fund
+          npx vite build --base=./
+          rm -rf android/app/src/main/assets/game
+          mkdir -p android/app/src/main/assets/game
+          cp -r dist/* android/app/src/main/assets/game/
+          ls -lh android/app/src/main/assets/game/
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -25,6 +36,7 @@ jobs:
           java-version: "17"
 
       - name: Accept SDK licenses and install NDK/CMake
+        working-directory: android
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
@@ -39,6 +51,7 @@ jobs:
           gradle-version: "8.7"
 
       - name: Build Debug APK
+        working-directory: android
         run: gradle --no-daemon assembleDebug
 
       - name: Upload APK Artifact

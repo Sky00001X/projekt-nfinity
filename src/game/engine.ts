@@ -59,6 +59,28 @@ const _vecToTarget = new THREE.Vector3();
 const _vecObjective = new THREE.Vector3();
 const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
 
+interface AndroidNativeBridge {
+  isZteBladeA73?: () => boolean;
+  saveAutoSave?: (json: string) => boolean;
+  loadAutoSave?: () => string;
+  clearAutoSave?: () => void;
+}
+
+function getAndroidBridge(): AndroidNativeBridge | null {
+  if (typeof window === 'undefined') return null;
+  const b = (window as unknown as { AndroidNative?: AndroidNativeBridge }).AndroidNative;
+  return b ?? null;
+}
+
+function detectBladeA73(): boolean {
+  try {
+    if (getAndroidBridge()?.isZteBladeA73?.()) return true;
+  } catch {
+    // ignore bridge error
+  }
+  return typeof navigator !== 'undefined' && isZteBladeA73UserAgent(navigator.userAgent);
+}
+
 function detectSoftwareGl(): boolean {
   try {
     const probe = document.createElement('canvas');
@@ -202,7 +224,7 @@ export class HorrorGameEngine {
     this.progress = loadProgress();
     this.settings = clampGameSettings(this.progress.settings);
     this.isSoftwareGl = detectSoftwareGl();
-    const isBladeA73 = typeof navigator !== 'undefined' && isZteBladeA73UserAgent(navigator.userAgent);
+    const isBladeA73 = detectBladeA73();
     this.isLowPerfDevice =
       this.isSoftwareGl ||
       this.settings.graphicsQuality === 'low' ||
@@ -528,7 +550,7 @@ export class HorrorGameEngine {
     this.progress.settings = this.settings;
     this.audio.applySettings(this.settings);
     saveProgress(this.progress);
-    const isBladeA73 = typeof navigator !== 'undefined' && isZteBladeA73UserAgent(navigator.userAgent);
+    const isBladeA73 = detectBladeA73();
     const wantLow =
       this.isSoftwareGl ||
       this.settings.graphicsQuality === 'low' ||
@@ -636,6 +658,8 @@ export class HorrorGameEngine {
 
   public hasSavedGame(): boolean {
     try {
+      const nativeRaw = getAndroidBridge()?.loadAutoSave?.();
+      if (nativeRaw && parseGameSave(nativeRaw) !== null) return true;
       return parseGameSave(localStorage.getItem(AUTOSAVE_KEY)) !== null;
     } catch {
       return false;
@@ -654,7 +678,9 @@ export class HorrorGameEngine {
         kills: this.kills,
         damageTaken: this.damageTaken,
       });
-      localStorage.setItem(AUTOSAVE_KEY, JSON.stringify(payload));
+      const json = JSON.stringify(payload);
+      localStorage.setItem(AUTOSAVE_KEY, json);
+      getAndroidBridge()?.saveAutoSave?.(json);
       this.lastAutoSaveElapsed = this.elapsedSeconds;
     } catch {
       // ignore storage quota errors
@@ -664,6 +690,7 @@ export class HorrorGameEngine {
   private clearAutoSave(): void {
     try {
       localStorage.removeItem(AUTOSAVE_KEY);
+      getAndroidBridge()?.clearAutoSave?.();
     } catch {
       // ignore storage errors
     }
@@ -672,7 +699,8 @@ export class HorrorGameEngine {
   public continueSavedGame(requestLock = true): boolean {
     let raw: string | null = null;
     try {
-      raw = localStorage.getItem(AUTOSAVE_KEY);
+      const nativeRaw = getAndroidBridge()?.loadAutoSave?.();
+      raw = nativeRaw && nativeRaw.length > 0 ? nativeRaw : localStorage.getItem(AUTOSAVE_KEY);
     } catch {
       return false;
     }

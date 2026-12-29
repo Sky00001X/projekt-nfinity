@@ -1,61 +1,46 @@
 package com.diestille.game
 
 import android.Manifest
-import android.app.ActivityManager
+import android.annotation.SuppressLint
 import android.app.AlertDialog
-import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Color
-import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
-import android.opengl.GLSurfaceView
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
-import android.widget.Button
-import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.TextView
+import android.webkit.ConsoleMessage
+import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import javax.microedition.khronos.egl.EGLConfig
-import javax.microedition.khronos.opengles.GL10
-import kotlin.math.hypot
+import androidx.webkit.WebViewAssetLoader
 
 /**
- * Natives Kotlin-Einstiegsspiel (KEIN WebView).
- * Rendert direkt ueber C++/NDK OpenGL ES 3.0 in einer Vollbild-GLSurfaceView.
+ * Vollstaendiges Android-Paket fuer "Die Stille — Letztes Licht".
+ * Native Kotlin/Java-Schicht:
+ * - 4-GB-RAM-Pruefung mit ausdruecklicher Ausnahme fuer ZTE Blade A73 (DeviceProfile.java)
+ * - Persistenter Auto-Save im Android-Speicher (SaveStorageManager.java)
+ * - Natives C++/NDK-Modul (libdiestille_engine.so)
+ * - Vollstaendige Offline-Auslieferung aller 3D-Welten, Autos, Monster, Texturen & Audio
+ *   ueber WebViewAssetLoader (kein Server, kein Internet noetig).
  */
 class MainActivity : AppCompatActivity() {
 
-    private var glView: GLSurfaceView? = null
+    private var webView: WebView? = null
     private lateinit var saveManager: SaveStorageManager
     private lateinit var profile: DeviceProfile
-    private val autoSaveHandler = Handler(Looper.getMainLooper())
-    private var lastTouchX = 0f
-    private var lastTouchY = 0f
-    private var movePointerId = MotionEvent.INVALID_POINTER_ID
-    private var lookPointerId = MotionEvent.INVALID_POINTER_ID
-    private var joyOriginX = 0f
-    private var joyOriginY = 0f
-    private var isPlaying = false
-    private var flashlightOn = true
 
-    private val autoSaveRunnable = object : Runnable {
-        override fun run() {
-            performAutoSave()
-            autoSaveHandler.postDelayed(this, 15_000L)
-        }
-    }
-
+    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -78,203 +63,90 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        // Natives C++/NDK Modul sicher laden
-        val nativeError = NativeBridge.ensureLoaded()
-        if (nativeError != null) {
-            showFatalDialog(
-                "Startfehler (Native Engine)",
-                "Die native Grafik-Engine konnte auf diesem Geraet nicht geladen werden:\n$nativeError"
-            )
-            return
-        }
-
-        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        val glesVersion = am?.deviceConfigurationInfo?.reqGlEsVersion ?: 0x20000
-        if (glesVersion < 0x30000) {
-            showFatalDialog(
-                "OpenGL ES 3.0 fehlt",
-                "Dieses Geraet unterstuetzt OpenGL ES 3.0 nicht (gefunden: 0x${glesVersion.toString(16)})."
-            )
-            return
+        // Natives C++/NDK-Qualitaetsprofil sicher anmelden (falls vorhanden)
+        try {
+            if (NativeBridge.ensureLoaded() == null) {
+                NativeBridge.setQualityProfile(
+                    profile.renderScale,
+                    profile.targetFps,
+                    profile.enableShadows,
+                    profile.maxParticles,
+                    profile.isZteBladeA73
+                )
+            }
+        } catch (_: Throwable) {
         }
 
         requestLegacyStoragePermissionIfNeeded()
 
-        NativeBridge.setQualityProfile(
-            profile.renderScale,
-            profile.targetFps,
-            profile.enableShadows,
-            profile.maxParticles,
-            profile.isZteBladeA73
-        )
+        val assetLoader = WebViewAssetLoader.Builder()
+            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
+            .build()
 
-        val existingSave = saveManager.readAutoSave()
-        if (!existingSave.isNullOrEmpty()) {
-            NativeBridge.loadSaveJson(existingSave)
-        }
-
-        val rootLayout = FrameLayout(this).apply {
+        val wv = WebView(this).apply {
             setBackgroundColor(Color.parseColor("#0D100F"))
-        }
+            setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            isVerticalScrollBarEnabled = false
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
 
-        val surface = GLSurfaceView(this).apply {
-            setEGLContextClientVersion(3)
-            preserveEGLContextOnPause = true
-            setRenderer(object : GLSurfaceView.Renderer {
-                private var surfaceScaled = false
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                mediaPlaybackRequiresUserGesture = false
+                allowFileAccess = false
+                allowContentAccess = false
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                cacheMode = WebSettings.LOAD_DEFAULT
+                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            }
 
-                override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-                    NativeBridge.onSurfaceCreated()
+            addJavascriptInterface(AndroidGameBridge(saveManager, profile), "AndroidNative")
+
+            webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView,
+                    request: WebResourceRequest
+                ): WebResourceResponse? {
+                    return assetLoader.shouldInterceptRequest(request.url)
                 }
 
-                override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
-                    if (!surfaceScaled && width > 0 && height > 0) {
-                        surfaceScaled = true
-                        val scaledW = (width * profile.renderScale).toInt().coerceAtLeast(320)
-                        val scaledH = (height * profile.renderScale).toInt().coerceAtLeast(180)
-                        if (scaledW != width || scaledH != height) {
-                            post {
-                                try {
-                                    holder.setFixedSize(scaledW, scaledH)
-                                } catch (_: Throwable) {
-                                }
-                            }
-                        }
-                        NativeBridge.onSurfaceChanged(scaledW, scaledH)
-                    } else if (width > 0 && height > 0) {
-                        NativeBridge.onSurfaceChanged(width, height)
-                    }
+                override fun shouldOverrideUrlLoading(
+                    view: WebView,
+                    request: WebResourceRequest
+                ): Boolean {
+                    val uri: Uri = request.url
+                    return uri.host != "appassets.androidplatform.net"
                 }
 
-                override fun onDrawFrame(gl: GL10?) {
-                    NativeBridge.onDrawFrame()
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    // Injiziere natives Geraeteprofil (ZTE Blade A73 / RAM) vor Spielstart
+                    val js = """
+                        window.__DIE_STILLE_NATIVE__ = {
+                            isZteBladeA73: ${profile.isZteBladeA73},
+                            ramGb: "${profile.getRamGbFormatted()}",
+                            model: "${Build.MODEL.replace("\"", "")}"
+                        };
+                    """.trimIndent()
+                    view?.evaluateJavascript(js, null)
                 }
-            })
-            renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
-            setOnTouchListener { _, event -> handleMultiTouch(event) }
+            }
+
+            webChromeClient = object : WebChromeClient() {
+                override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean = true
+            }
         }
 
-        glView = surface
-        rootLayout.addView(
-            surface,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        )
-
-        // Native Spiel-HUD & Startbildschirm ueber der OpenGL-Welt
-        val titleOverlay = buildTitleOverlay {
-            isPlaying = true
-            it.visibility = View.GONE
-            enableImmersiveFullscreen()
-        }
-        val hudOverlay = buildMinimalHud()
-        rootLayout.addView(hudOverlay)
-        rootLayout.addView(titleOverlay)
-
-        // WICHTIG: setContentView ZUERST, dann erst Immersive-Mode im decorView.post!
-        setContentView(rootLayout)
+        webView = wv
+        setContentView(wv)
         window.decorView.post { enableImmersiveFullscreen() }
+
+        // Lade das vollstaendige, offline eingebettete 3D-Spiel
+        wv.loadUrl("https://appassets.androidplatform.net/assets/game/index.html")
     }
-
-    private fun buildTitleOverlay(onStart: (View) -> Unit): View {
-        val overlay = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL or Gravity.START
-            setBackgroundColor(Color.parseColor("#880A0D0C"))
-            setPadding(dp(48), dp(24), dp(48), dp(24))
-        }
-
-        val kicker = TextView(this).apply {
-            text = "QUARANTAENE-SEKTOR 4 · LETZTES LICHT"
-            setTextColor(Color.parseColor("#D6A548"))
-            textSize = 12f
-            letterSpacing = 0.2f
-        }
-        overlay.addView(kicker)
-
-        val title = TextView(this).apply {
-            text = "DIE STILLE"
-            setTextColor(Color.parseColor("#EFECE3"))
-            textSize = 46f
-            typeface = Typeface.SERIF
-            setPadding(0, dp(4), 0, dp(16))
-        }
-        overlay.addView(title)
-
-        val startBtn = Button(this).apply {
-            text = "SPIEL STARTEN"
-            setTextColor(Color.parseColor("#111312"))
-            textSize = 14f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(28), dp(12), dp(28), dp(12))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#D6A548"))
-                cornerRadius = dp(4).toFloat()
-            }
-            setOnClickListener { onStart(overlay) }
-        }
-        overlay.addView(
-            startBtn,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        )
-
-        val info = TextView(this).apply {
-            val profileLabel = if (profile.isZteBladeA73) {
-                "ZTE Blade A73 · Fluss-Profil aktiv"
-            } else {
-                "${profile.getRamGbFormatted()} RAM · Bereit"
-            }
-            text = "$profileLabel · Auto-Speicher aktiv"
-            setTextColor(Color.parseColor("#B5B3A8"))
-            textSize = 11f
-            setPadding(0, dp(18), 0, 0)
-        }
-        overlay.addView(info)
-
-        return overlay
-    }
-
-    private fun buildMinimalHud(): View {
-        val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.TOP or Gravity.END
-            setPadding(dp(18), dp(14), dp(18), dp(14))
-        }
-
-        val hint = TextView(this).apply {
-            text = "Links ziehen: Gehen  ·  Rechts ziehen: Umsehen"
-            setTextColor(Color.parseColor("#CCECEAE0"))
-            textSize = 11f
-            setPadding(0, dp(8), dp(16), 0)
-        }
-        bar.addView(hint)
-
-        val lightBtn = Button(this).apply {
-            text = "LICHT AN"
-            setTextColor(Color.parseColor("#EFECE3"))
-            textSize = 11f
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#991A1E1C"))
-                setStroke(dp(1), Color.parseColor("#88D6A548"))
-                cornerRadius = dp(4).toFloat()
-            }
-            setOnClickListener {
-                flashlightOn = !flashlightOn
-                text = if (flashlightOn) "LICHT AN" else "LICHT AUS"
-                NativeBridge.setFlashlight(flashlightOn)
-            }
-        }
-        bar.addView(lightBtn)
-
-        return bar
-    }
-
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     private fun showFatalDialog(title: String, message: String) {
         val fallback = View(this).apply { setBackgroundColor(Color.parseColor("#0D100F")) }
@@ -285,71 +157,6 @@ class MainActivity : AppCompatActivity() {
             .setCancelable(false)
             .setPositiveButton("Beenden") { _, _ -> finish() }
             .show()
-    }
-
-    private fun handleMultiTouch(event: MotionEvent): Boolean {
-        val view = glView ?: return false
-        if (!isPlaying) return false
-
-        val halfWidth = view.width * 0.45f
-        val actionIndex = event.actionIndex
-        val pointerId = event.getPointerId(actionIndex)
-
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
-                val x = event.getX(actionIndex)
-                val y = event.getY(actionIndex)
-                if (x < halfWidth && movePointerId == MotionEvent.INVALID_POINTER_ID) {
-                    movePointerId = pointerId
-                    joyOriginX = x
-                    joyOriginY = y
-                } else if (lookPointerId == MotionEvent.INVALID_POINTER_ID) {
-                    lookPointerId = pointerId
-                    lastTouchX = x
-                    lastTouchY = y
-                }
-            }
-            MotionEvent.ACTION_MOVE -> {
-                for (i in 0 until event.pointerCount) {
-                    val pid = event.getPointerId(i)
-                    val x = event.getX(i)
-                    val y = event.getY(i)
-                    if (pid == movePointerId) {
-                        val dx = x - joyOriginX
-                        val dy = y - joyOriginY
-                        val dist = hypot(dx, dy).coerceAtLeast(1f)
-                        val maxR = 120f
-                        val mag = (dist / maxR).coerceAtMost(1f)
-                        NativeBridge.setTouchMove((dx / dist) * mag, -(dy / dist) * mag)
-                    } else if (pid == lookPointerId) {
-                        NativeBridge.addLookDelta(x - lastTouchX, y - lastTouchY)
-                        lastTouchX = x
-                        lastTouchY = y
-                    }
-                }
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
-                if (pointerId == movePointerId) {
-                    movePointerId = MotionEvent.INVALID_POINTER_ID
-                    NativeBridge.setTouchMove(0f, 0f)
-                }
-                if (pointerId == lookPointerId) {
-                    lookPointerId = MotionEvent.INVALID_POINTER_ID
-                }
-            }
-        }
-        return true
-    }
-
-    private fun performAutoSave() {
-        if (!NativeBridge.isLoaded()) return
-        try {
-            val json = NativeBridge.getSaveJson()
-            if (json.isNotEmpty()) {
-                saveManager.writeAutoSave(json)
-            }
-        } catch (_: Throwable) {
-        }
     }
 
     private fun requestLegacyStoragePermissionIfNeeded() {
@@ -393,7 +200,6 @@ class MainActivity : AppCompatActivity() {
                     )
             }
         } catch (_: Throwable) {
-            // Sicher abfangen, falls OEM-ROM Insets-API verweigert
         }
     }
 
@@ -404,16 +210,40 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        glView?.onResume()
-        autoSaveHandler.postDelayed(autoSaveRunnable, 15_000L)
+        webView?.onResume()
+        webView?.resumeTimers()
     }
 
     override fun onPause() {
-        performAutoSave()
-        autoSaveHandler.removeCallbacks(autoSaveRunnable)
-        glView?.onPause()
+        webView?.onPause()
+        webView?.pauseTimers()
         super.onPause()
     }
+
+    override fun onDestroy() {
+        webView?.destroy()
+        webView = null
+        super.onDestroy()
+    }
+}
+
+class AndroidGameBridge(
+    private val saveManager: SaveStorageManager,
+    private val profile: DeviceProfile
+) {
+    @JavascriptInterface
+    fun saveAutoSave(json: String): Boolean = saveManager.writeAutoSave(json)
+
+    @JavascriptInterface
+    fun loadAutoSave(): String = saveManager.readAutoSave() ?: ""
+
+    @JavascriptInterface
+    fun clearAutoSave() {
+        saveManager.clearSave()
+    }
+
+    @JavascriptInterface
+    fun isZteBladeA73(): Boolean = profile.isZteBladeA73
 }
 
 object NativeBridge {
@@ -429,8 +259,6 @@ object NativeBridge {
             t.message ?: t.javaClass.simpleName
         }
     }
-
-    fun isLoaded(): Boolean = loaded
 
     external fun setQualityProfile(
         renderScale: Float,

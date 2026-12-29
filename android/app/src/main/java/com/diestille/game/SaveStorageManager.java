@@ -74,6 +74,20 @@ public final class SaveStorageManager {
         return mainFile.exists() && mainFile.length() > 10;
     }
 
+    public synchronized void clearSave() {
+        File dir = resolveSaveDir();
+        File mainFile = new File(dir, SAVE_FILE_NAME);
+        File backupFile = new File(dir, BACKUP_FILE_NAME);
+        if (mainFile.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            mainFile.delete();
+        }
+        if (backupFile.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            backupFile.delete();
+        }
+    }
+
     private String readFile(File file) {
         if (!file.exists()) return null;
         try (FileInputStream fis = new FileInputStream(file);
