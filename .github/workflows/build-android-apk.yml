@@ -22,7 +22,7 @@ jobs:
 
       - name: Build offline 3D game assets into Android APK
         run: |
-          npm install --no-audit --no-fund
+          npm install --legacy-peer-deps --no-audit --no-fund
           npx vite build --base=./
           rm -rf android/app/src/main/assets/game
           mkdir -p android/app/src/main/assets/game
