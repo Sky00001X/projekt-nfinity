@@ -1,18 +1,28 @@
 package com.diestille.game
 
 import android.Manifest
+import android.app.ActivityManager
 import android.app.AlertDialog
+import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.opengl.GLSurfaceView
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -26,7 +36,7 @@ import kotlin.math.hypot
  */
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var glView: GLSurfaceView
+    private var glView: GLSurfaceView? = null
     private lateinit var saveManager: SaveStorageManager
     private lateinit var profile: DeviceProfile
     private val autoSaveHandler = Handler(Looper.getMainLooper())
@@ -36,6 +46,8 @@ class MainActivity : AppCompatActivity() {
     private var lookPointerId = MotionEvent.INVALID_POINTER_ID
     private var joyOriginX = 0f
     private var joyOriginY = 0f
+    private var isPlaying = false
+    private var flashlightOn = true
 
     private val autoSaveRunnable = object : Runnable {
         override fun run() {
@@ -46,30 +58,48 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        enableImmersiveFullscreen()
+
+        try {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } catch (_: Throwable) {
+        }
 
         saveManager = SaveStorageManager(this)
         profile = DeviceProfile.evaluate(this)
 
         // 4-GB-RAM-Pruefung mit ausdruecklicher Ausnahme fuer ZTE Blade A73
         if (!profile.isAllowed) {
-            AlertDialog.Builder(this)
-                .setTitle("Nicht unterstuetztes Geraet")
-                .setMessage(
-                    "Die Stille benoetigt mindestens 4 GB RAM.\n" +
-                        "Erkannt: ${profile.getRamGbFormatted()} (${Build.MODEL}).\n" +
-                        "Ausnahme: ZTE Blade A73."
-                )
-                .setCancelable(false)
-                .setPositiveButton("Beenden") { _, _ -> finish() }
-                .show()
+            showFatalDialog(
+                "Nicht unterstuetztes Geraet",
+                "Die Stille benoetigt mindestens 4 GB RAM.\n" +
+                    "Erkannt: ${profile.getRamGbFormatted()} (${Build.MODEL}).\n" +
+                    "Ausnahme: ZTE Blade A73."
+            )
+            return
+        }
+
+        // Natives C++/NDK Modul sicher laden
+        val nativeError = NativeBridge.ensureLoaded()
+        if (nativeError != null) {
+            showFatalDialog(
+                "Startfehler (Native Engine)",
+                "Die native Grafik-Engine konnte auf diesem Geraet nicht geladen werden:\n$nativeError"
+            )
+            return
+        }
+
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val glesVersion = am?.deviceConfigurationInfo?.reqGlEsVersion ?: 0x20000
+        if (glesVersion < 0x30000) {
+            showFatalDialog(
+                "OpenGL ES 3.0 fehlt",
+                "Dieses Geraet unterstuetzt OpenGL ES 3.0 nicht (gefunden: 0x${glesVersion.toString(16)})."
+            )
             return
         }
 
         requestLegacyStoragePermissionIfNeeded()
 
-        // Natives C++/NDK Render-Setup mit geraetespezifischem Profil
         NativeBridge.setQualityProfile(
             profile.renderScale,
             profile.targetFps,
@@ -83,24 +113,35 @@ class MainActivity : AppCompatActivity() {
             NativeBridge.loadSaveJson(existingSave)
         }
 
-        glView = GLSurfaceView(this).apply {
+        val rootLayout = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#0D100F"))
+        }
+
+        val surface = GLSurfaceView(this).apply {
             setEGLContextClientVersion(3)
             preserveEGLContextOnPause = true
             setRenderer(object : GLSurfaceView.Renderer {
+                private var surfaceScaled = false
+
                 override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
                     NativeBridge.onSurfaceCreated()
                 }
 
-                private var surfaceScaled = false
-
                 override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
-                    if (!surfaceScaled) {
+                    if (!surfaceScaled && width > 0 && height > 0) {
                         surfaceScaled = true
                         val scaledW = (width * profile.renderScale).toInt().coerceAtLeast(320)
                         val scaledH = (height * profile.renderScale).toInt().coerceAtLeast(180)
-                        post { holder.setFixedSize(scaledW, scaledH) }
+                        if (scaledW != width || scaledH != height) {
+                            post {
+                                try {
+                                    holder.setFixedSize(scaledW, scaledH)
+                                } catch (_: Throwable) {
+                                }
+                            }
+                        }
                         NativeBridge.onSurfaceChanged(scaledW, scaledH)
-                    } else {
+                    } else if (width > 0 && height > 0) {
                         NativeBridge.onSurfaceChanged(width, height)
                     }
                 }
@@ -113,11 +154,144 @@ class MainActivity : AppCompatActivity() {
             setOnTouchListener { _, event -> handleMultiTouch(event) }
         }
 
-        setContentView(glView)
+        glView = surface
+        rootLayout.addView(
+            surface,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        // Native Spiel-HUD & Startbildschirm ueber der OpenGL-Welt
+        val titleOverlay = buildTitleOverlay {
+            isPlaying = true
+            it.visibility = View.GONE
+            enableImmersiveFullscreen()
+        }
+        val hudOverlay = buildMinimalHud()
+        rootLayout.addView(hudOverlay)
+        rootLayout.addView(titleOverlay)
+
+        // WICHTIG: setContentView ZUERST, dann erst Immersive-Mode im decorView.post!
+        setContentView(rootLayout)
+        window.decorView.post { enableImmersiveFullscreen() }
+    }
+
+    private fun buildTitleOverlay(onStart: (View) -> Unit): View {
+        val overlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            setBackgroundColor(Color.parseColor("#880A0D0C"))
+            setPadding(dp(48), dp(24), dp(48), dp(24))
+        }
+
+        val kicker = TextView(this).apply {
+            text = "QUARANTAENE-SEKTOR 4 · LETZTES LICHT"
+            setTextColor(Color.parseColor("#D6A548"))
+            textSize = 12f
+            letterSpacing = 0.2f
+        }
+        overlay.addView(kicker)
+
+        val title = TextView(this).apply {
+            text = "DIE STILLE"
+            setTextColor(Color.parseColor("#EFECE3"))
+            textSize = 46f
+            typeface = Typeface.SERIF
+            setPadding(0, dp(4), 0, dp(16))
+        }
+        overlay.addView(title)
+
+        val startBtn = Button(this).apply {
+            text = "SPIEL STARTEN"
+            setTextColor(Color.parseColor("#111312"))
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(28), dp(12), dp(28), dp(12))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#D6A548"))
+                cornerRadius = dp(4).toFloat()
+            }
+            setOnClickListener { onStart(overlay) }
+        }
+        overlay.addView(
+            startBtn,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        val info = TextView(this).apply {
+            val profileLabel = if (profile.isZteBladeA73) {
+                "ZTE Blade A73 · Fluss-Profil aktiv"
+            } else {
+                "${profile.getRamGbFormatted()} RAM · Bereit"
+            }
+            text = "$profileLabel · Auto-Speicher aktiv"
+            setTextColor(Color.parseColor("#B5B3A8"))
+            textSize = 11f
+            setPadding(0, dp(18), 0, 0)
+        }
+        overlay.addView(info)
+
+        return overlay
+    }
+
+    private fun buildMinimalHud(): View {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP or Gravity.END
+            setPadding(dp(18), dp(14), dp(18), dp(14))
+        }
+
+        val hint = TextView(this).apply {
+            text = "Links ziehen: Gehen  ·  Rechts ziehen: Umsehen"
+            setTextColor(Color.parseColor("#CCECEAE0"))
+            textSize = 11f
+            setPadding(0, dp(8), dp(16), 0)
+        }
+        bar.addView(hint)
+
+        val lightBtn = Button(this).apply {
+            text = "LICHT AN"
+            setTextColor(Color.parseColor("#EFECE3"))
+            textSize = 11f
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#991A1E1C"))
+                setStroke(dp(1), Color.parseColor("#88D6A548"))
+                cornerRadius = dp(4).toFloat()
+            }
+            setOnClickListener {
+                flashlightOn = !flashlightOn
+                text = if (flashlightOn) "LICHT AN" else "LICHT AUS"
+                NativeBridge.setFlashlight(flashlightOn)
+            }
+        }
+        bar.addView(lightBtn)
+
+        return bar
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun showFatalDialog(title: String, message: String) {
+        val fallback = View(this).apply { setBackgroundColor(Color.parseColor("#0D100F")) }
+        setContentView(fallback)
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setCancelable(false)
+            .setPositiveButton("Beenden") { _, _ -> finish() }
+            .show()
     }
 
     private fun handleMultiTouch(event: MotionEvent): Boolean {
-        val halfWidth = glView.width * 0.45f
+        val view = glView ?: return false
+        if (!isPlaying) return false
+
+        val halfWidth = view.width * 0.45f
         val actionIndex = event.actionIndex
         val pointerId = event.getPointerId(actionIndex)
 
@@ -168,67 +342,95 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun performAutoSave() {
-        val json = NativeBridge.getSaveJson()
-        if (json.isNotEmpty()) {
-            saveManager.writeAutoSave(json)
+        if (!NativeBridge.isLoaded()) return
+        try {
+            val json = NativeBridge.getSaveJson()
+            if (json.isNotEmpty()) {
+                saveManager.writeAutoSave(json)
+            }
+        } catch (_: Throwable) {
         }
     }
 
     private fun requestLegacyStoragePermissionIfNeeded() {
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q) {
-            val granted = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.WRITE_EXTERNAL_STORAGE
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                ActivityCompat.requestPermissions(
+            try {
+                val granted = ContextCompat.checkSelfPermission(
                     this,
-                    arrayOf(
-                        Manifest.permission.READ_EXTERNAL_STORAGE,
-                        Manifest.permission.WRITE_EXTERNAL_STORAGE
-                    ),
-                    1001
-                )
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!granted) {
+                    ActivityCompat.requestPermissions(
+                        this,
+                        arrayOf(
+                            Manifest.permission.READ_EXTERNAL_STORAGE,
+                            Manifest.permission.WRITE_EXTERNAL_STORAGE
+                        ),
+                        1001
+                    )
+                }
+            } catch (_: Throwable) {
             }
         }
     }
 
     private fun enableImmersiveFullscreen() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.setDecorFitsSystemWindows(false)
-            window.insetsController?.let { controller ->
-                controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
-                controller.systemBarsBehavior =
-                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.setDecorFitsSystemWindows(false)
+                val controller = window.insetsController
+                if (controller != null) {
+                    controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                    controller.systemBarsBehavior =
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = (
+                    View.SYSTEM_UI_FLAG_FULLSCREEN
+                        or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    )
             }
-        } else {
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility = (
-                View.SYSTEM_UI_FLAG_FULLSCREEN
-                    or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                    or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                )
+        } catch (_: Throwable) {
+            // Sicher abfangen, falls OEM-ROM Insets-API verweigert
         }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) enableImmersiveFullscreen()
     }
 
     override fun onResume() {
         super.onResume()
-        if (::glView.isInitialized) glView.onResume()
+        glView?.onResume()
         autoSaveHandler.postDelayed(autoSaveRunnable, 15_000L)
     }
 
     override fun onPause() {
         performAutoSave()
         autoSaveHandler.removeCallbacks(autoSaveRunnable)
-        if (::glView.isInitialized) glView.onPause()
+        glView?.onPause()
         super.onPause()
     }
 }
 
 object NativeBridge {
-    init {
-        System.loadLibrary("diestille_engine")
+    private var loaded = false
+
+    fun ensureLoaded(): String? {
+        if (loaded) return null
+        return try {
+            System.loadLibrary("diestille_engine")
+            loaded = true
+            null
+        } catch (t: Throwable) {
+            t.message ?: t.javaClass.simpleName
+        }
     }
+
+    fun isLoaded(): Boolean = loaded
 
     external fun setQualityProfile(
         renderScale: Float,
@@ -243,6 +445,7 @@ object NativeBridge {
     external fun onDrawFrame()
     external fun setTouchMove(x: Float, y: Float)
     external fun addLookDelta(dx: Float, dy: Float)
+    external fun setFlashlight(on: Boolean)
     external fun getSaveJson(): String
     external fun loadSaveJson(json: String)
 }
