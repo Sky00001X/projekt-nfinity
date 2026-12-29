@@ -17,9 +17,29 @@ export function TouchControls({ engineRef, hasNearbyPrompt, phoneOpen }: TouchCo
 
   const MAX_JOY = 42;
 
+  const safeCapture = (el: HTMLElement, pointerId: number) => {
+    try {
+      if (!el.hasPointerCapture?.(pointerId)) {
+        el.setPointerCapture?.(pointerId);
+      }
+    } catch {
+      // Mobile WebView / cancelled touch may throw InvalidStateError or NotFoundError
+    }
+  };
+
+  const safeRelease = (el: HTMLElement, pointerId: number) => {
+    try {
+      if (el.hasPointerCapture?.(pointerId)) {
+        el.releasePointerCapture?.(pointerId);
+      }
+    } catch {
+      // ignore release errors
+    }
+  };
+
   const onJoyDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    safeCapture(e.currentTarget, e.pointerId);
     const rect = e.currentTarget.getBoundingClientRect();
     joyPointerId.current = e.pointerId;
     joyCenter.current = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
@@ -47,6 +67,7 @@ export function TouchControls({ engineRef, hasNearbyPrompt, phoneOpen }: TouchCo
   const onJoyUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.pointerId !== joyPointerId.current) return;
     e.stopPropagation();
+    safeRelease(e.currentTarget, e.pointerId);
     joyPointerId.current = null;
     setKnobOffset({ x: 0, y: 0 });
     engineRef.current?.setTouchMove(0, 0);
@@ -54,7 +75,7 @@ export function TouchControls({ engineRef, hasNearbyPrompt, phoneOpen }: TouchCo
 
   const onLookDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (lookPointerId.current !== null) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    safeCapture(e.currentTarget, e.pointerId);
     lookPointerId.current = e.pointerId;
     lookLast.current = { x: e.clientX, y: e.clientY };
   };
@@ -69,6 +90,7 @@ export function TouchControls({ engineRef, hasNearbyPrompt, phoneOpen }: TouchCo
 
   const onLookUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.pointerId !== lookPointerId.current) return;
+    safeRelease(e.currentTarget, e.pointerId);
     lookPointerId.current = null;
   };
 
@@ -81,6 +103,7 @@ export function TouchControls({ engineRef, hasNearbyPrompt, phoneOpen }: TouchCo
         onPointerMove={onLookMove}
         onPointerUp={onLookUp}
         onPointerCancel={onLookUp}
+        onLostPointerCapture={onLookUp}
       />
 
       {/* Left Virtual Movement Joystick */}
@@ -90,6 +113,7 @@ export function TouchControls({ engineRef, hasNearbyPrompt, phoneOpen }: TouchCo
         onPointerMove={onJoyMove}
         onPointerUp={onJoyUp}
         onPointerCancel={onJoyUp}
+        onLostPointerCapture={onJoyUp}
         aria-label="Bewegungs-Joystick"
       >
         <div
