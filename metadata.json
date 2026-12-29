@@ -1,0 +1,6 @@
+{
+  "name": "Die Stille — Letztes Licht",
+  "description": "Realistisches First-Person-Survival-Horror-Spiel in einer von der Natur zurückeroberten, verlassenen Stadt mit Story, dynamischem Wasser, animierten Händen und Touch-Steuerung.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
